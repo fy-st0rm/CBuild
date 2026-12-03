@@ -162,6 +162,8 @@ enemy.cpp           → unchanged
 
 This makes repeated builds significantly faster as projects grow.
 
+Same-named sources in different folders are kept separate, so `foo/bar.c` and `xyz/bar.c` are compiled into their own object files.
+
 ## Build Configuration
 
 CBuild exposes a small API for configuring your build.
@@ -184,6 +186,22 @@ You can also use compatible compilers such as Clang.
 
 ```c
 cbuild_out(&cbuild, "build/game");
+```
+
+### Static Library
+
+Build a static library with `ar`:
+
+```c
+cbuild_static(&cbuild, "build/libmath.a");
+```
+
+### Dynamic Library
+
+Build a shared library (objects are compiled with `-fPIC` automatically):
+
+```c
+cbuild_dynamic(&cbuild, "build/libmath.so");
 ```
 
 ### Compiler Flags
@@ -261,6 +279,24 @@ Edit → Build → Run
 with a single command:
 
 ```bash
+./cbuild
+```
+
+---
+
+## Examples
+
+Runnable projects live in `examples/`:
+
+* `examples/multiple-same-name` — `foo/bar.c` and `xyz/bar.c` as separate sources
+* `examples/static-library` — static library built with `ar`
+* `examples/dynamic-library` — shared library
+
+Bootstrap and run any of them from its own folder:
+
+```bash
+cd examples/static-library
+gcc -o cbuild cbuild.c
 ./cbuild
 ```
 

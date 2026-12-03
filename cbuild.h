@@ -43,11 +43,18 @@ void cbuild_string_list_print(CBuildStringList* sl);                     // Prin
 void cbuild_string_list_free(CBuildStringList* sl);                      // Cleans the memory
 
 // :cbuild def
+typedef enum {
+  CBUILD_EXE = 0,
+  CBUILD_STATIC,
+  CBUILD_DYNAMIC
+} CBuildTarget;
+
 typedef struct {
   const char* cc;
   const char* out;
   const char* out_dir;
   const char* artifacts_dir;
+  CBuildTarget target;
   CBuildStringList flags;
   CBuildStringList inc_paths;
   CBuildStringList lib_paths;
@@ -63,6 +70,8 @@ void __cbuild_rebuild_itself(int argc, char** argv, const char* cc, const char* 
 
 void cbuild_cc(CBuild* cb, const char* cc);    // Sets the compiler (gcc,g++,clang,etc)
 void cbuild_out(CBuild* cb, const char* out);  // Sets the output path (build/executable)
+void cbuild_static(CBuild* cb, const char* out);   // Builds a static library (.a) with ar
+void cbuild_dynamic(CBuild* cb, const char* out);  // Builds a shared library (.so)
 
 /* Adds flags to the build */
 #define cbuild_flags(cb, ...) \
@@ -244,6 +253,19 @@ void cbuild_out(CBuild* cb, const char* out) {
   cbuild_panic(cbuild_mkdir(cb->artifacts_dir) == 0, "Failed to create artifacts dir");
 }
 
+void cbuild_static(CBuild* cb, const char* out) {
+  cbuild_out(cb, out);
+  cb->target = CBUILD_STATIC;
+}
+
+void cbuild_dynamic(CBuild* cb, const char* out) {
+  cbuild_out(cb, out);
+  cb->target = CBUILD_DYNAMIC;
+
+  // Shared library objects must be position independent
+  cbuild_string_list_append(&cb->flags, "-fPIC");
+}
+
 int cbuild_execute_single(CBuild* cb, const char* file) {
   char obj[PATH_MAX];
   char dep[PATH_MAX];
@@ -257,8 +279,19 @@ int cbuild_execute_single(CBuild* cb, const char* file) {
   const char *dot = strrchr(name, '.');
   int base_len = dot ? (int)(dot - name) : (int)strlen(name);
 
-  snprintf(obj, sizeof(obj), "%s/%.*s.o", cb->artifacts_dir, base_len, name);
-  snprintf(dep, sizeof(dep), "%s/%.*s.d", cb->artifacts_dir, base_len, name);
+  // Keep the directory as part of the artifact name so same-named sources in
+  // different folders (foo/bar.c vs xyz/bar.c) don't share one object file.
+  // The path is flattened with '_' because the artifacts dir is one folder.
+  int path_len = (int)(name - file) + base_len;
+  char base[PATH_MAX];
+  snprintf(base, sizeof(base), "%.*s", path_len, file);
+
+  for (char *p = base; *p; p++)
+    if (*p == '/')
+      *p = '_';
+
+  snprintf(obj, sizeof(obj), "%s/%s.o", cb->artifacts_dir, base);
+  snprintf(dep, sizeof(dep), "%s/%s.d", cb->artifacts_dir, base);
 
   // Save the obj so it's linked in regardless of whether we recompile it
   cbuild_string_list_append(&cb->objs, obj);
@@ -311,6 +344,30 @@ void cbuild_execute(CBuild* cb) {
     cbuild_panic(status == 0, "Compilation failed for: %s", src);
   }
 
+  // Static libraries are archived with ar instead of linked
+  if (cb->target == CBUILD_STATIC) {
+    CBuildStringList cmd = {0};
+
+    cbuild_string_list_append(&cmd, "ar");
+    cbuild_string_list_append(&cmd, "rcs");
+
+    // Output
+    cbuild_string_list_append(&cmd, cb->out);
+
+    // Object files
+    for (int i = 0; i < cb->objs.len; i++) {
+      cbuild_string_list_append(&cmd, cb->objs.items[i]);
+    }
+
+    cmd.items[cmd.len] = NULL;
+
+    int status = cbuild_run_cmd(cmd.items);
+    cbuild_string_list_free(&cmd);
+
+    cbuild_panic(status == 0, "Archiving failed");
+    return;
+  }
+
   // Linking
   CBuildStringList cmd = {0};
 
@@ -319,6 +376,10 @@ void cbuild_execute(CBuild* cb) {
   // flags
   for (int i = 0; i < cb->flags.len; i++)
     cbuild_string_list_append(&cmd, cb->flags.items[i]);
+
+  // Shared libraries need the linker to emit a dynamic library
+  if (cb->target == CBUILD_DYNAMIC)
+    cbuild_string_list_append(&cmd, "-shared");
 
   // Output
   cbuild_string_list_append(&cmd, "-o");
