@@ -55,6 +55,7 @@ typedef struct {
   const char* out_dir;
   const char* artifacts_dir;
   CBuildTarget target;
+  int jobs;
   CBuildStringList flags;
   CBuildStringList inc_paths;
   CBuildStringList lib_paths;
@@ -72,6 +73,7 @@ void cbuild_cc(CBuild* cb, const char* cc);    // Sets the compiler (gcc,g++,cla
 void cbuild_out(CBuild* cb, const char* out);  // Sets the output path (build/executable)
 void cbuild_static(CBuild* cb, const char* out);   // Builds a static library (.a) with ar
 void cbuild_dynamic(CBuild* cb, const char* out);  // Builds a shared library (.so)
+void cbuild_jobs(CBuild* cb, int jobs);            // Sets max parallel compile jobs
 
 /* Adds flags to the build */
 #define cbuild_flags(cb, ...) \
@@ -99,6 +101,7 @@ int cbuild_run_bin(CBuild* cb, int argc, char** argv);   // Runs the output exec
 // :utils def
 time_t cbuild_last_write_time(const char* path);  // Returns the write time of the file
 int cbuild_run_cmd(const char **args);            // Runs the cmd in different process
+int cbuild_run_cmd_async(const char **args);      // Starts the cmd and returns its pid
 void cbuild_print_args(const char** args);        // Prints the arguments
 int cbuild_mkdir(const char* path);               // Makes a single directory
 
@@ -266,10 +269,12 @@ void cbuild_dynamic(CBuild* cb, const char* out) {
   cbuild_string_list_append(&cb->flags, "-fPIC");
 }
 
-int cbuild_execute_single(CBuild* cb, const char* file) {
-  char obj[PATH_MAX];
-  char dep[PATH_MAX];
+void cbuild_jobs(CBuild* cb, int jobs) {
+  cbuild_panic(jobs > 0, "Jobs must be at least 1");
+  cb->jobs = jobs;
+}
 
+void __cbuild_object_paths(CBuild* cb, const char* file, char* obj, size_t obj_size, char* dep, size_t dep_size) {
   const char *name = strrchr(file, '/');
   if (name)
     name++;
@@ -290,17 +295,11 @@ int cbuild_execute_single(CBuild* cb, const char* file) {
     if (*p == '/')
       *p = '_';
 
-  snprintf(obj, sizeof(obj), "%s/%s.o", cb->artifacts_dir, base);
-  snprintf(dep, sizeof(dep), "%s/%s.d", cb->artifacts_dir, base);
+  snprintf(obj, obj_size, "%s/%s.o", cb->artifacts_dir, base);
+  snprintf(dep, dep_size, "%s/%s.d", cb->artifacts_dir, base);
+}
 
-  // Save the obj so it's linked in regardless of whether we recompile it
-  cbuild_string_list_append(&cb->objs, obj);
-
-  if (!__cbuild_needs_rebuild(obj, dep, file)) {
-    cbuild_log("Up to date, skipping: %s\n", file);
-    return 0;
-  }
-
+CBuildStringList __cbuild_compile_cmd(CBuild* cb, const char* file, const char* obj, const char* dep) {
   CBuildStringList cmd = {0};
 
   // Main build cmd
@@ -331,18 +330,67 @@ int cbuild_execute_single(CBuild* cb, const char* file) {
   // and append() never adds one on its own
   cmd.items[cmd.len] = NULL;
 
-  int status = cbuild_run_cmd(cmd.items);
-  cbuild_string_list_free(&cmd);
-
-  return status;
+  return cmd;
 }
 
 void cbuild_execute(CBuild* cb) {
+  int max_jobs = cb->jobs > 0 ? cb->jobs : 1;
+  pid_t* pids = NULL;
+  int running = 0;
+
+  if (cb->jobs > 0 && cb->srcs.len > 0) {
+    pids = (pid_t*) malloc(sizeof(pid_t) * cb->srcs.len);
+    cbuild_panic(pids != NULL, "Failed to allocate pid list");
+  }
+
   for (int i = 0; i < cb->srcs.len; i++) {
     const char* src = cb->srcs.items[i];
-    int status = cbuild_execute_single(cb, src);
-    cbuild_panic(status == 0, "Compilation failed for: %s", src);
+
+    char obj[PATH_MAX];
+    char dep[PATH_MAX];
+    __cbuild_object_paths(cb, src, obj, sizeof(obj), dep, sizeof(dep));
+
+    // Save the obj so it's linked in regardless of whether we recompile it
+    cbuild_string_list_append(&cb->objs, obj);
+
+    if (!__cbuild_needs_rebuild(obj, dep, src)) {
+      cbuild_log("Up to date, skipping: %s\n", src);
+      continue;
+    }
+
+    CBuildStringList cmd = __cbuild_compile_cmd(cb, src, obj, dep);
+
+    if (cb->jobs <= 0) {
+      int status = cbuild_run_cmd(cmd.items);
+      cbuild_string_list_free(&cmd);
+      cbuild_panic(status == 0, "Compilation failed for: %s", src);
+      continue;
+    }
+
+    // Wait for the oldest compile to finish when the jobs cap is reached
+    if (running >= max_jobs) {
+      int status;
+      waitpid(pids[0], &status, 0);
+
+      for (int j = 1; j < running; j++)
+        pids[j - 1] = pids[j];
+
+      running--;
+      cbuild_panic(WIFEXITED(status) && WEXITSTATUS(status) == 0, "Compilation failed");
+    }
+
+    pids[running++] = cbuild_run_cmd_async(cmd.items);
+    cbuild_string_list_free(&cmd);
   }
+
+  // Wait for the remaining compiles
+  for (int i = 0; i < running; i++) {
+    int status;
+    waitpid(pids[i], &status, 0);
+    cbuild_panic(WIFEXITED(status) && WEXITSTATUS(status) == 0, "Compilation failed");
+  }
+
+  free(pids);
 
   // Static libraries are archived with ar instead of linked
   if (cb->target == CBUILD_STATIC) {
@@ -449,7 +497,7 @@ time_t cbuild_last_write_time(const char* path) {
 #endif
 }
 
-int cbuild_run_cmd(const char **args) {
+int cbuild_run_cmd_async(const char **args) {
   cbuild_print_args(args);
 
 #ifdef _WIN32
@@ -467,11 +515,17 @@ int cbuild_run_cmd(const char **args) {
     _exit(127);
   }
 
+  return pid;
+#endif
+}
+
+int cbuild_run_cmd(const char **args) {
+  int pid = cbuild_run_cmd_async(args);
+
   int status;
   waitpid(pid, &status, 0);
 
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
 }
 
 void cbuild_print_args(const char** args) {

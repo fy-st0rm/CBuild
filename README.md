@@ -204,6 +204,16 @@ Build a shared library (objects are compiled with `-fPIC` automatically):
 cbuild_dynamic(&cbuild, "build/libmath.so");
 ```
 
+### Parallel Compilation
+
+Compile up to `n` source files at once:
+
+```c
+cbuild_jobs(&cbuild, 4);
+```
+
+Without `cbuild_jobs`, sources compile one at a time. Linking and `ar` still run once after all compiles finish.
+
 ### Compiler Flags
 
 ```c
@@ -291,6 +301,7 @@ Runnable projects live in `examples/`:
 * `examples/multiple-same-name` — `foo/bar.c` and `xyz/bar.c` as separate sources
 * `examples/static-library` — static library built with `ar`
 * `examples/dynamic-library` — shared library
+* `examples/parallel-build` — compiling several sources with `cbuild_jobs`
 
 Bootstrap and run any of them from its own folder:
 
